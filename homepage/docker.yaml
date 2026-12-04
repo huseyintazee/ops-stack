@@ -1,0 +1,5 @@
+# https://gethomepage.dev/configs/docker/
+# Socket'e doğrudan değil, salt okunur proxy üzerinden (docker-compose.yml → socket-proxy).
+homesvfresh:
+  host: socket-proxy
+  port: 2375

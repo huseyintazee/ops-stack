@@ -1,0 +1,16 @@
+# Yeni proje şablonu: targets/<proje>.yml olarak kopyalayın.
+project: example
+description: Kısa açıklama
+server: homesvfresh
+
+homepage:
+  group: Example
+
+uptime:
+  - name: Example — public health
+    type: http # http | keyword | json-query | docker | tcp
+    url: https://example.huseyintaze.com/
+    interval: 60
+    notify: [telegram]
+
+metrics: [] # Faz 2: [{job, targets: ["host:port"], metrics_path?}]

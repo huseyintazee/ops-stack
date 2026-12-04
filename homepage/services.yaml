@@ -1,0 +1,70 @@
+# https://gethomepage.dev/configs/services/
+# Bağlantılar (href) Cloudflare Access arkasındaki adresler; widget url'leri iç Docker ağındaki adresler.
+# {{HOMEPAGE_VAR_*}} değerleri compose'daki environment'tan gelir (sırlar repoda değil).
+# Yeni proje: targets/<proje>.yml + aşağıya aynı adla bir grup + settings.yaml → layout.
+
+- Ops:
+    - Uptime Kuma:
+        icon: uptime-kuma.svg
+        href: https://ops-uptime.{{HOMEPAGE_VAR_BASE_DOMAIN}}
+        description: Erişilebilirlik ve bildirimler
+        server: homesvfresh
+        container: ops-uptime-kuma-1
+        widget:
+          type: uptimekuma
+          url: http://uptime-kuma:3001
+          slug: "{{HOMEPAGE_VAR_UPTIME_KUMA_SLUG}}"
+    - Beszel:
+        icon: beszel.svg
+        href: https://ops-beszel.{{HOMEPAGE_VAR_BASE_DOMAIN}}
+        description: Sunucu ve konteyner kaynakları
+        server: homesvfresh
+        container: ops-beszel-1
+        widget:
+          type: beszel
+          url: http://beszel:8090
+          version: 2
+          username: "{{HOMEPAGE_VAR_BESZEL_USER}}"
+          password: "{{HOMEPAGE_VAR_BESZEL_PASSWORD}}"
+          fields: ["systems", "up"]
+    - Dozzle:
+        icon: dozzle.svg
+        href: https://ops-logs.{{HOMEPAGE_VAR_BASE_DOMAIN}}
+        description: Canlı konteyner logları
+        server: homesvfresh
+        container: ops-dozzle-1
+    - Portainer:
+        icon: portainer.svg
+        href: https://ops-portainer.{{HOMEPAGE_VAR_BASE_DOMAIN}}
+        description: Konteyner / stack yönetimi
+        server: homesvfresh
+        container: ops-portainer-1
+        widget:
+          type: portainer
+          url: http://portainer:9000
+          env: "{{HOMEPAGE_VAR_PORTAINER_ENV}}"
+          key: "{{HOMEPAGE_VAR_PORTAINER_KEY}}"
+          fields: ["running", "stopped", "total"]
+    - Cloudflare Zero Trust:
+        icon: cloudflare-zero-trust.svg
+        href: https://one.dash.cloudflare.com/
+        description: Tunnel ve Access politikaları
+
+- Oliven:
+    - Oliven:
+        icon: mdi-sprout
+        href: https://oliven.huseyintaze.com
+        description: Uygulama
+        siteMonitor: https://oliven.huseyintaze.com/api/health
+        server: homesvfresh
+        container: oliven-app-1
+    - Oliven DB:
+        icon: postgres.svg
+        description: PostgreSQL 17
+        server: homesvfresh
+        container: oliven-db-1
+    - Oliven MinIO:
+        icon: minio.svg
+        description: Dosya deposu
+        server: homesvfresh
+        container: oliven-minio-1

@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # Deploy workflow'u sürüm etiketini yayına almadan önce aynı kontrolleri bu dosyadan çağırır
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Compose, YAML ve shell doğrulaması
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: YAML lint
+        run: |
+          pipx install yamllint >/dev/null
+          yamllint --strict .
+
+      - name: Compose doğrulaması (tüm profiller, örnek değerlerle)
+        run: |
+          sed -e 's/^BASE_DOMAIN=$/BASE_DOMAIN=example.com/' \
+              -e 's/^DOCKER_GID=$/DOCKER_GID=988/' \
+              -e 's/^RUN_UID=$/RUN_UID=1000/' \
+              -e 's/^RUN_GID=$/RUN_GID=1000/' .env.example > .env
+          mkdir -p secrets && printf 'ci-placeholder' > secrets/portainer_admin_password
+          docker compose --profile core --profile agent config -q
+          docker compose --profile core --profile agent config --services
+
+      - name: Sabit imaj sürümleri (latest / etiketsiz yok)
+        run: |
+          if grep -E '^\s*image:' docker-compose.yml | grep -Eq ':latest\s*$|image:\s*[^:]+\s*$'; then
+            echo "::error::docker-compose.yml'de sabit sürümsüz imaj var"; exit 1
+          fi
+
+      - name: Arayüz portları yalnızca 127.0.0.1
+        run: |
+          if docker compose --profile core --profile agent config --format json \
+            | jq -e '[.services[] | (.ports // [])[] | select(.host_ip != "127.0.0.1")] | length > 0' >/dev/null; then
+            echo "::error::127.0.0.1 dışına yayımlanan port var"; exit 1
+          fi
+
+      - name: Shellcheck
+        run: shellcheck scripts/*.sh
+
+      - name: Write-env testi
+        run: |
+          BASE_DOMAIN=example.com DOCKER_GID=988 RUN_UID=1000 RUN_GID=1000 sh scripts/write-env.sh > /tmp/env
+          grep -q "^BASE_DOMAIN='example.com'$" /tmp/env
+          grep -q "^HOMEPAGE_PORT='3190'$" /tmp/env
+          ! grep -q PORTAINER_ADMIN_PASSWORD /tmp/env

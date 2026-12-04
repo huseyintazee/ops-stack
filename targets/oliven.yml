@@ -1,0 +1,45 @@
+# =============================================================================
+# Proje hedefi: Oliven
+# Yeni proje = bu klasöre yeni dosya (şablon: _template.yml). Biçim README → "Yeni proje ekleme".
+#   uptime   → Uptime Kuma'ya eklenecek izleyiciler (Faz 1'de arayüzden elle; liste burada tutulur)
+#   homepage → homepage/services.yaml'daki grup adı
+#   metrics  → Faz 2: Prometheus file_sd hedefleri (exporter'lar "monitoring" ağı üzerinden)
+# =============================================================================
+project: oliven
+description: Oliven takip sistemi
+server: homesvfresh
+
+homepage:
+  group: Oliven
+
+uptime:
+  - name: Oliven — public health
+    type: json-query # Uptime Kuma: "HTTP(s) - Json Query"
+    url: https://oliven.huseyintaze.com/api/health
+    json_query: status
+    expected: ok
+    interval: 60
+    notify: [telegram]
+  - name: Oliven — app konteyneri
+    type: docker # Docker host: homesvfresh (tcp://socket-proxy:2375)
+    container: oliven-app-1
+    interval: 60
+    notify: [telegram]
+  - name: Oliven — db konteyneri
+    type: docker
+    container: oliven-db-1
+    interval: 120
+    notify: [telegram]
+  - name: Oliven — minio konteyneri
+    type: docker
+    container: oliven-minio-1
+    interval: 120
+    notify: [telegram]
+
+# Faz 2 (henüz kullanılmıyor)
+metrics:
+  - job: oliven-postgres
+    targets: ["oliven-postgres-exporter:9187"]
+  - job: oliven-minio
+    targets: ["oliven-minio:9000"]
+    metrics_path: /minio/v2/metrics/cluster

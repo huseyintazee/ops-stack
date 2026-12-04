@@ -1,0 +1,262 @@
+# =============================================================================
+# ops-stack — izleme ve yönetim yığını (Faz 1)
+#
+# Profiller:
+#   core     Homepage, Uptime Kuma, Beszel hub, Dozzle, Portainer CE, docker socket proxy
+#   agent    Beszel agent + ona özel socket proxy (BESZEL_AGENT_KEY tanımlıysa deploy açar)
+#   metrics  (Faz 2) Prometheus, Grafana, Loki, Alloy — henüz yok
+#   admin    (ileride) pgAdmin/CloudBeaver, RedisInsight — henüz yok
+#
+# Kurallar:
+#   - Arayüzler yalnızca 127.0.0.1'e yayımlanır; dışarıya Cloudflare Tunnel + Access ile açılır (README).
+#   - Docker socket'e yalnızca socket proxy'ler ve Portainer bağlanır. Proxy'ler salt okunur ve
+#     yalnızca izin verilen API yollarını geçirir (regex allowlist).
+#   - Sabit imaj sürümleri; `latest` kullanılmaz.
+#
+# Değerler .env'den gelir (deploy sırasında GitHub production ortamından üretilir; bkz. .env.example).
+# =============================================================================
+name: ops
+
+x-defaults: &defaults
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  # ---------------------------------------------------------------------------
+  # Docker socket proxy (salt okunur) — Homepage, Dozzle, Uptime Kuma kullanır.
+  # Yalnızca "socket" iç ağında; internete ve host'a açık değildir.
+  # Engellenen istekler bu konteynerin logunda "blocked" olarak görünür.
+  # ---------------------------------------------------------------------------
+  socket-proxy:
+    <<: *defaults
+    image: wollomatic/socket-proxy:1.14.0
+    profiles: [core]
+    user: "65534:${DOCKER_GID:-988}"
+    read_only: true
+    cap_drop: [ALL]
+    mem_limit: 32m
+    command:
+      - "-loglevel=INFO"
+      - "-listenip=0.0.0.0"
+      - "-proxyport=2375"
+      - "-allowfrom=homepage,dozzle,uptime-kuma"
+      - "-allowGET=(/v1\\.[0-9]+)?/(_ping|version|info|events|containers/json|containers/[a-zA-Z0-9_.-]+/(json|logs|stats|top))"
+      - "-allowHEAD=(/v1\\.[0-9]+)?/_ping"
+      - "-allowhealthcheck"
+      - "-watchdoginterval=300"
+      - "-stoponwatchdog"
+      - "-shutdowngracetime=5"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    healthcheck:
+      test: ["CMD", "./healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks: [socket]
+
+  # ---------------------------------------------------------------------------
+  # Homepage — tek giriş sayfası
+  # ---------------------------------------------------------------------------
+  homepage:
+    <<: *defaults
+    image: ghcr.io/gethomepage/homepage:v2.9.1
+    profiles: [core]
+    mem_limit: 192m
+    depends_on:
+      socket-proxy:
+        condition: service_healthy
+    environment:
+      HOMEPAGE_ALLOWED_HOSTS: "ops.${BASE_DOMAIN},localhost:${HOMEPAGE_PORT:-3190},127.0.0.1:${HOMEPAGE_PORT:-3190}"
+      LOG_TARGETS: stdout
+      PUID: ${RUN_UID:-1000}
+      PGID: ${RUN_GID:-1000}
+      HOMEPAGE_VAR_BASE_DOMAIN: ${BASE_DOMAIN}
+      HOMEPAGE_VAR_UPTIME_KUMA_SLUG: ${UPTIME_KUMA_STATUS_SLUG:-ops}
+      HOMEPAGE_VAR_PORTAINER_ENV: ${PORTAINER_ENDPOINT_ID:-3}
+      HOMEPAGE_VAR_PORTAINER_KEY: ${HOMEPAGE_PORTAINER_KEY:-}
+      HOMEPAGE_VAR_BESZEL_USER: ${HOMEPAGE_BESZEL_USER:-}
+      HOMEPAGE_VAR_BESZEL_PASSWORD: ${HOMEPAGE_BESZEL_PASSWORD:-}
+    volumes:
+      - ./homepage:/app/config
+    ports:
+      - "127.0.0.1:${HOMEPAGE_PORT:-3190}:3000"
+    networks: [ops, socket]
+
+  # ---------------------------------------------------------------------------
+  # Uptime Kuma — HTTP/keyword/konteyner yoklamaları, durum sayfası, Telegram bildirimi
+  # (Docker konteyner izleyicileri için Docker host: tcp://socket-proxy:2375)
+  # ---------------------------------------------------------------------------
+  uptime-kuma:
+    <<: *defaults
+    image: louislam/uptime-kuma:2.5.13-slim
+    profiles: [core]
+    mem_limit: 256m
+    environment:
+      TZ: ${TZ:-Europe/Istanbul}
+    volumes:
+      - uptime-kuma:/app/data
+    ports:
+      - "127.0.0.1:${UPTIME_KUMA_PORT:-3191}:3001"
+    networks: [ops, socket]
+
+  # ---------------------------------------------------------------------------
+  # Beszel hub — sunucu/konteyner kaynak geçmişi ve eşik alarmları
+  # Agent'a TCP değil, paylaşılan volume'daki unix socket üzerinden bağlanır.
+  # ---------------------------------------------------------------------------
+  beszel:
+    <<: *defaults
+    image: henrygd/beszel:0.21.2
+    profiles: [core]
+    mem_limit: 128m
+    environment:
+      APP_URL: "https://ops-beszel.${BASE_DOMAIN}"
+    volumes:
+      - beszel-data:/beszel_data
+      - beszel-socket:/beszel_socket
+    ports:
+      - "127.0.0.1:${BESZEL_PORT:-3192}:8090"
+    healthcheck:
+      test: ["CMD", "/beszel", "health", "--url", "http://localhost:8090"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks: [ops]
+
+  # ---------------------------------------------------------------------------
+  # Beszel agent — host ağında (gerçek ağ arayüzü istatistikleri için) ama dinlediği
+  # yer TCP portu değil unix socket'tir; Docker'a yalnızca kendi proxy'si üzerinden erişir.
+  # ---------------------------------------------------------------------------
+  beszel-agent:
+    <<: *defaults
+    image: henrygd/beszel-agent:0.21.2
+    profiles: [agent]
+    network_mode: host
+    mem_limit: 64m
+    depends_on:
+      socket-proxy-beszel:
+        condition: service_healthy
+    environment:
+      LISTEN: /beszel_socket/beszel.sock
+      KEY: ${BESZEL_AGENT_KEY:-}
+      DOCKER_HOST: unix:///docker-proxy/proxy.sock
+      LOG_LEVEL: warn
+    volumes:
+      - beszel-agent-data:/var/lib/beszel-agent
+      - beszel-socket:/beszel_socket
+      - beszel-docker-proxy:/docker-proxy
+    healthcheck:
+      test: ["CMD", "/agent", "health"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # Beszel agent'a özel proxy: yalnızca konteyner listesi + istatistik (inspect/env YOK).
+  # Ağsız çalışır; unix socket'i paylaşılan volume'a açar. Volume kök sahipli olduğundan
+  # uid 0 ile ama TÜM capability'ler düşürülmüş, salt okunur dosya sistemiyle çalışır.
+  socket-proxy-beszel:
+    <<: *defaults
+    image: wollomatic/socket-proxy:1.14.0
+    profiles: [agent]
+    user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    network_mode: none
+    mem_limit: 32m
+    command:
+      - "-loglevel=WARN"
+      - "-proxysocketendpoint=/docker-proxy/proxy.sock"
+      - "-proxysocketendpointfilemode=0600"
+      - "-allowGET=(/v1\\.[0-9]+)?/(_ping|version|info|containers/json|containers/[a-zA-Z0-9_.-]+/stats)"
+      - "-allowHEAD=(/v1\\.[0-9]+)?/_ping"
+      - "-allowhealthcheck"
+      - "-shutdowngracetime=5"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - beszel-docker-proxy:/docker-proxy
+    healthcheck:
+      test: ["CMD", "./healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # ---------------------------------------------------------------------------
+  # Dozzle — canlı log izleme (salt okunur: actions/shell kapalı, proxy POST'a izin vermez)
+  # ---------------------------------------------------------------------------
+  dozzle:
+    <<: *defaults
+    image: amir20/dozzle:v11.6.0
+    profiles: [core]
+    mem_limit: 64m
+    depends_on:
+      socket-proxy:
+        condition: service_healthy
+    environment:
+      DOZZLE_REMOTE_HOST: "tcp://socket-proxy:2375|${SERVER_LABEL:-homesvfresh}"
+      DOZZLE_NO_ANALYTICS: "true"
+      DOZZLE_ENABLE_ACTIONS: "false"
+      DOZZLE_ENABLE_SHELL: "false"
+      DOZZLE_HOSTNAME: ${SERVER_LABEL:-homesvfresh}
+    ports:
+      - "127.0.0.1:${DOZZLE_PORT:-3193}:8080"
+    healthcheck:
+      test: ["CMD", "/dozzle", "healthcheck"]
+      interval: 60s
+      timeout: 30s
+      retries: 5
+      start_period: 30s
+    # "socket" iç ağdır (internal): port yayımlamak için ops ağı da gerekir
+    networks: [ops, socket]
+
+  # ---------------------------------------------------------------------------
+  # Portainer CE (LTS) — konteyner/stack yönetimi. Socket'e DOĞRUDAN bağlanır (= root yetkisi):
+  # yalnızca Cloudflare Access arkasında açılır. İlk yönetici parolası secret dosyasından.
+  # ---------------------------------------------------------------------------
+  portainer:
+    <<: *defaults
+    image: portainer/portainer-ce:2.39.9
+    profiles: [core]
+    mem_limit: 128m
+    command:
+      - "--admin-password-file=/run/secrets/portainer_admin_password"
+    secrets:
+      - portainer_admin_password
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - portainer-data:/data
+    ports:
+      - "127.0.0.1:${PORTAINER_PORT:-3194}:9000"
+    networks: [ops]
+
+# -----------------------------------------------------------------------------
+# Faz 2 (profile: metrics) — prometheus, grafana, loki, alloy "services" altına eklenecek.
+# Hedefler targets/*.yml dosyalarından (Prometheus file_sd) üretilecek; projelerin
+# exporter'larına "monitoring" adlı harici ağ üzerinden erişilecek.
+# -----------------------------------------------------------------------------
+
+secrets:
+  portainer_admin_password:
+    file: ./secrets/portainer_admin_password
+
+networks:
+  ops:
+    name: ops
+  socket:
+    name: ops-socket
+    internal: true
+
+volumes:
+  uptime-kuma: # YEDEKLE
+  beszel-data: # YEDEKLE
+  portainer-data: # YEDEKLE
+  beszel-agent-data:
+  beszel-socket:
+  beszel-docker-proxy:

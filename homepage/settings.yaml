@@ -1,0 +1,18 @@
+# https://gethomepage.dev/configs/settings/
+title: Ops
+description: Sistemler — izleme ve yönetim
+theme: dark
+color: slate
+headerStyle: clean
+language: tr
+hideVersion: true
+statusStyle: dot
+disableUpdateCheck: true
+
+layout:
+  Ops:
+    style: row
+    columns: 5
+  Oliven:
+    style: row
+    columns: 4

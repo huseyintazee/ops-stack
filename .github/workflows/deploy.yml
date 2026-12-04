@@ -1,0 +1,118 @@
+name: Deploy (production — self-hosted runner)
+
+# SÜRÜM ETİKETİ ile yayın: VERSION dosyası güncellenir → commit → `git tag vX.Y.Z` → `git push --follow-tags`
+#   1. ci      — CI workflow'u etiketin commit'inde yeniden çalışır
+#   2. deploy  — SUNUCUNUN KENDİSİNDE: etiketin main'de olduğunu ve VERSION ile eşleştiğini doğrular,
+#                .env + sırları "production" ortamından üretir, yedek alır, compose up --wait, arayüzleri yoklar
+#   3. release — GitHub Releases'a CHANGELOG.md'deki notlarla kayıt
+# main'e push yayına ÇIKMAZ (yalnızca CI). Eski sürüme dönmek: Actions → Deploy → Run workflow → version: v0.1.0
+# Yeni sunucu: sudo bash scripts/provision-server.sh → runner "ops-production" etiketiyle kaydolur.
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Yayına alınacak sürüm etiketi (örn. v0.1.0) — geri dönüş için eski bir sürüm de olabilir"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: CI (sürüm etiketi)
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    needs: ci
+    if: ${{ !cancelled() && (needs.ci.result == 'success' || needs.ci.result == 'skipped') }}
+    runs-on: [self-hosted, linux, ops-production]
+    environment:
+      name: production
+      url: https://ops.${{ vars.BASE_DOMAIN }}
+    timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Sürümü belirle
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          tag="$REF_NAME"
+          [ "$EVENT" = workflow_dispatch ] && tag="$INPUT_VERSION"
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Geçersiz sürüm etiketi: '$tag' (beklenen biçim vX.Y.Z)"; exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ steps.version.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Etiketi doğrula (main dalında + VERSION ile aynı)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          file="$(tr -d '[:space:]' < VERSION)"
+          [ "$file" = "$VERSION" ] || { echo "::error::Etiket v$VERSION ama VERSION dosyası $file"; exit 1; }
+          git merge-base --is-ancestor HEAD origin/main || { echo "::error::v$VERSION etiketi main dalında değil"; exit 1; }
+          echo "✔ v$VERSION ($(git rev-parse --short HEAD)) yayına alınacak"
+
+      - name: Deploy
+        env:
+          OPS_VERSION: ${{ steps.version.outputs.version }}
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/opt/ops-stack' }}
+          # --- Variables (gizli değil) ---
+          BASE_DOMAIN: ${{ vars.BASE_DOMAIN }}
+          SERVER_LABEL: ${{ vars.SERVER_LABEL }}
+          TZ: ${{ vars.TZ }}
+          HOMEPAGE_PORT: ${{ vars.HOMEPAGE_PORT }}
+          UPTIME_KUMA_PORT: ${{ vars.UPTIME_KUMA_PORT }}
+          BESZEL_PORT: ${{ vars.BESZEL_PORT }}
+          DOZZLE_PORT: ${{ vars.DOZZLE_PORT }}
+          PORTAINER_PORT: ${{ vars.PORTAINER_PORT }}
+          UPTIME_KUMA_STATUS_SLUG: ${{ vars.UPTIME_KUMA_STATUS_SLUG }}
+          PORTAINER_ENDPOINT_ID: ${{ vars.PORTAINER_ENDPOINT_ID }}
+          BESZEL_AGENT_KEY: ${{ vars.BESZEL_AGENT_KEY }}
+          HOMEPAGE_BESZEL_USER: ${{ vars.HOMEPAGE_BESZEL_USER }}
+          # --- Secrets ---
+          PORTAINER_ADMIN_PASSWORD: ${{ secrets.PORTAINER_ADMIN_PASSWORD }}
+          HOMEPAGE_PORTAINER_KEY: ${{ secrets.HOMEPAGE_PORTAINER_KEY }}
+          HOMEPAGE_BESZEL_PASSWORD: ${{ secrets.HOMEPAGE_BESZEL_PASSWORD }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: bash scripts/deploy.sh
+
+  release:
+    name: GitHub Release
+    needs: deploy
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Sürüm notları (CHANGELOG.md) ile release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.deploy.outputs.tag }}
+        run: |
+          awk -v tag="$TAG" '$0 ~ "^## " tag "( |$)" {on=1; next} on && /^## / {exit} on {print}' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "Sürüm notu bulunamadı (CHANGELOG.md)." > notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" --title "ops-stack $TAG" --notes-file notes.md --verify-tag
+          fi

@@ -1,0 +1,12 @@
+# https://gethomepage.dev/widgets/
+# Sunucu kaynakları Beszel'den gelir (services.yaml); burada yalnızca başlık bilgileri.
+- greeting:
+    text_size: xl
+    text: homesvfresh
+- datetime:
+    text_size: md
+    locale: tr
+    format:
+      dateStyle: long
+      timeStyle: short
+      hour12: false
